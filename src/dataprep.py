@@ -755,7 +755,7 @@ def make_chunks(records: list[dict], tokenizer=None) -> list[Document]:
     require(len({c.metadata["chunk_id"] for c in chunks}) == len(chunks), "Duplicate chunks")
     return chunks
 
-#
+
 class LegalBertEmbeddings(Embeddings):
     """
     Generate dense vector embeddings using LegalBERT with batched inference

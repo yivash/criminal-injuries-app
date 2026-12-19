@@ -15,7 +15,8 @@ LegalBertEmbeddings used for
 
 This is an edition-specific parser, not a general PDF-table parser. The PDF hash,
 layout checks, exact row counts, all level/amount pairs, and regression checks
-must pass. Source text is retained (in "data" folder) alongside derived hierarchy for auditing.
+must pass. The original PDF is retained in the data directory. Extracted page
+text is stored alongside structured records for auditing.
 The current app can search the new records, but complete comparisons and parent
 expansion still require the retrieval changes discussed separately.
 """
@@ -31,9 +32,16 @@ import tempfile
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
-from pypdf import PdfReader
+import torch
+from transformers import AutoModel, AutoTokenizer, PreTrainedTokenizerBase
+from pypdf import PageObject, PdfReader
+
+from langchain_community.vectorstores import FAISS
 from langchain_core.embeddings import Embeddings
+from langchain_core.documents import Document
+from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 ROOT = Path(__file__).resolve().parent.parent
 PDF_PATH = ROOT / "data" / "criminal-injuries-compensation-scheme-2012.pdf"
@@ -78,26 +86,69 @@ A_GROUPS = {
 }
 REGIONS = {"GENERAL", "HEAD & NECK", "UPPER LIMBS", "TORSO", "LOWER LIMBS"}
 
+############################################
+### UTILITY FUNCTIONS AND PDF EXTRACTION ###
+############################################
 
 def clean(text: str) -> str:
+    """
+    Clean-up whitespace.
+
+    Args:
+        text (str): Input string.
+
+    Returns:
+        str: Outputs string.
+    """
     return re.sub(r"\s+", " ", text).strip()
 
 
-def digest(value) -> str:
+def digest(value: Any) -> str:
+    """
+    Accepts JSON-serialisable values, including dictionaries and lists.
+
+    Args:
+        value (Any): JSON-serialisable Python object.
+
+    Returns:
+        str: String representation of the hash-value.
+    """
     return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def require(condition: bool, message: str) -> None:
+    """
+    Raise error if condition hasn'e been met.
+
+    Args:
+        condition (bool): Any expression resulting in boolean.
+        message (str): Message to return not met.
+
+    Raises:
+        ValueError: ValueError with cusom message.
+    """
     if not condition:
         raise ValueError(message)
 
 
 def slug(text: str) -> str:
+    """
+    Converts text to lowercase using case folding and replaces sequences outside ASCII letters and digits with hyphens.
+
+    Args:
+        text (str): Input text.
+
+    Returns:
+        str: Formatted text.
+    """
     return re.sub(r"[^a-z0-9]+", "-", text.casefold()).strip("-")
 
 
 @dataclass
 class Block:
+    """
+    Represents an extracted PDF text block with positional, page-range and formatting information.
+    """
     text: str
     x: float
     y: float
@@ -107,15 +158,23 @@ class Block:
     italic: bool = False
 
 
-def page_lines(page, number: int) -> list[Block]:
-    """Read content order; join same-baseline fragments (including split words).
-
+def page_lines(page: PageObject, number: int) -> list[Block]:
+    """
+    Read content order; join same-baseline fragments (including split words).
     Do not sort by y: many price cells are emitted AFTER their wrapped
     descriptions, despite sharing the first line's y coordinate.
+
+    Args:
+        page (PageObject): Page.
+        number (int): Number.
+
+    Returns:
+        list[Block]: Structured list.
     """
     spans = []
 
     def visitor(text, cm, tm, font, size):
+        """Helper function to append spans."""
         if text.strip() and tm[5] > 55:  # body; excludes running page number
             spans.append(Block(text.rstrip("\n"), tm[4], tm[5], tm[5],
                                number, number, "Italic" in str((font or {}).get("/BaseFont"))))
@@ -131,8 +190,20 @@ def page_lines(page, number: int) -> list[Block]:
             lines.append(replace(item))
     return [replace(line, text=clean(line.text)) for line in lines]
 
+##################################
+### STRUCTURED RECORD CREATION ###
+##################################
 
-def load_source(path: Path):
+def load_source(path: Path) -> tuple[PdfReader, list[str]]:
+    """
+    Load source artifacts.
+
+    Args:
+        path (Path): Path to objects.
+
+    Returns:
+        tuple[PdfReader, list[str]]: PdfReader object and corresponding page texts.
+    """
     require(path.is_file(), f"Scheme PDF not found: {path}")
     require(hashlib.sha256(path.read_bytes()).hexdigest() == EXPECTED_SHA256,
             "Unexpected PDF edition. Do not bypass this check: review the parser for the new PDF.")
@@ -146,7 +217,19 @@ def load_source(path: Path):
     return reader, pages
 
 
-def make_record(kind, text, first, last=None, **metadata):
+def make_record(kind: str, text: str, first: int, last=None, **metadata) -> dict:
+    """
+    Create record.
+
+    Args:
+        kind (str): kind.
+        text (str): text.
+        first (int): first page.
+        last (int | None, optional): last page. Defaults to None.
+
+    Returns:
+        dict: Text and metadata.
+    """
     text = text.strip()
     require(bool(text), f"Empty {kind} record")
     meta = dict(source="data/criminal-injuries-compensation-scheme-2012.pdf",
@@ -157,7 +240,16 @@ def make_record(kind, text, first, last=None, **metadata):
     return {"text": text, "metadata": meta}
 
 
-def referenced_paragraphs(text):
+def referenced_paragraphs(text: str) -> list:
+    """
+    Extracts unique paragraph identifiers from textual references and expands numeric ranges.
+
+    Args:
+        text (str): Input text.
+
+    Returns:
+        list: References paragraphs.
+    """
     refs = []
     pattern = r"\bparagraphs?\s+(\d+[A-Z]?(?:(?:\s*,\s*|\s+and\s+|\s+to\s+)\d+[A-Z]?)*)"
     for match in re.finditer(pattern, text, re.I):
@@ -168,12 +260,21 @@ def referenced_paragraphs(text):
     return list(dict.fromkeys(refs))
 
 
-def rule_records(reader):
-    """Headings are detached BEFORE assigning numbered provisions to sections."""
+def rule_records(reader: PdfReader) -> tuple[list[dict], list[dict]]:
+    """
+    Headings are detached BEFORE assigning numbered provisions to sections.
+
+    Args:
+        reader (PdfReader): Reader.
+
+    Returns:
+        tuple[list[dict], list[dict]]: Records and sections.
+    """
     records, current, section = [], None, "Introduction"
     pending_heading = []
 
     def finish():
+        """Finalises and appends the current rule record, including its cross-reference metadata."""
         nonlocal current
         if current:
             body = "\n".join(current["parts"])
@@ -246,7 +347,16 @@ def rule_records(reader):
     return records, sections
 
 
-def tariff_blocks(reader):
+def tariff_blocks(reader: PdfReader) -> list:
+    """
+    Returns reconstructed PDF text blocks containing headings, notes, descriptions and priced rows.
+
+    Args:
+        reader (PdfReader): Reader.
+
+    Returns:
+        list: Fixed tariffs.
+    """
     blocks = []
     for n in range(56, 81):
         page_blocks = []
@@ -315,7 +425,16 @@ def tariff_blocks(reader):
     return fixed
 
 
-def level_amounts(pages):
+def level_amounts(pages: list[str]) -> dict:
+    """
+    Create explicit mappimg of level amounts.
+
+    Args:
+        pages (list[str]): Input pages context.
+
+    Returns:
+        dict: Reuired mapping.
+    """
     pairs = LEVEL_TABLE.findall(pages[51])
     amounts = {code: int(value.replace(",", "")) for code, value in pairs}
     require(len(pairs) == len(amounts) == 35, "Tariff level table incomplete/duplicated")
@@ -326,8 +445,19 @@ def level_amounts(pages):
     return amounts
 
 
-def tariff_records(reader, pages, amounts):
-    """Maintain region/category + unpriced ancestor stack, never prior priced row."""
+
+def tariff_records(reader: PdfReader, pages: list[str], amounts: dict[str, int]) -> tuple[list[dict], list[dict]]:
+    """
+    Maintain region/category + unpriced ancestor stack, never prior priced row.
+
+    Args:
+        reader (PdfReader): Reader.
+        pages (list[str]): Pages.
+        amounts (dict[str, int]): Level amounts.
+
+    Returns:
+        tuple[list[dict], list[dict]]: Entries and notes.
+    """
     entries, notes = [], []
     region, category, subcategory, stack = "", "", "", []
     category_page, region_page, subcategory_page = 56, 56, 56
@@ -448,8 +578,18 @@ def tariff_records(reader, pages, amounts):
     return entries, notes
 
 
-def maximum_records(entries):
-    """Precomputed searchable maxima; computation always uses the FULL tariff."""
+def maximum_records(entries: list[dict]) -> list:
+    """
+    Precompute searchable maximum tariff amounts for Part A, Part B
+    and the combined tariff using all extracted tariff entries.
+
+    Args:
+        entries (list[dict]): Structured tariff entries before chunking.
+
+    Returns:
+        list: Summary records containing maximum amounts and
+        the corresponding tariff entries.
+    """
     records = []
     for part in ("A", "B", "all"):
         selected = [r for r in entries if part == "all" or r["metadata"]["tariff_part"] == part]
@@ -468,7 +608,20 @@ def maximum_records(entries):
     return records
 
 
-def build_records(reader, pages):
+def build_records(reader: PdfReader, pages: list[str]) -> tuple[list[dict], dict[str, int], list[dict]]:
+    """
+    Build and validate structured records, tariff amounts and sections.
+
+    Args:
+        reader (PdfReader): PDF reader for layout-aware extraction.
+        pages (list[str]): Extracted plain text for each PDF page.
+
+    Returns:
+        tuple[list[dict], dict[str, int], list[dict]]: A tuple containing:
+            - Structured records for retrieval.
+            - Mapping of tariff level codes to amounts in GBP.
+            - Complete section records with child record references.
+    """
     records, sections = rule_records(reader)
     amounts = level_amounts(pages)
     entries, notes = tariff_records(reader, pages, amounts)
@@ -497,7 +650,14 @@ def build_records(reader, pages):
     return records, amounts, sections
 
 
-def validate_records(records, sections):
+def validate_records(records: list[dict], sections: list[dict]):
+    """
+    Validate input objects and raise error if validatoin not successful.
+
+    Args:
+        records (list[dict]): Records.
+        sections (list[dict]): Sections.
+    """
     ids = [r["metadata"]["record_id"] for r in records]
     require(len(ids) == len(set(ids)), "Duplicate record IDs")
     entries = [r for r in records if r["metadata"]["kind"] == "tariff_entry"]
@@ -523,8 +683,20 @@ def validate_records(records, sections):
         require("Note [" not in row["metadata"]["description"], "Note merged into priced injury")
     require(all(set(s["metadata"]["child_record_ids"]).issubset(ids) for s in sections), "Broken section children")
 
+###############################
+### CHUNKING AND EMBEDDINGS ###
+###############################
 
-def chunk_prefix(meta):
+def chunk_prefix(meta: dict[str, Any]) -> str:
+    """
+    Returns a contextual prefix string, potentially empty.
+
+    Args:
+        meta (dict[str, Any]): Input metadata.
+
+    Returns:
+        str: Formatted record.
+    """
     if meta["kind"] == "rule":
         return f"{meta['section_title']} | Paragraph {meta['paragraph']}\n"
     if meta["kind"] == "tariff_entry":
@@ -536,9 +708,26 @@ def chunk_prefix(meta):
     return ""
 
 
-def make_chunks(records, tokenizer=None):
-    from langchain_core.documents import Document
-    from langchain_text_splitters import RecursiveCharacterTextSplitter
+def make_chunks(records: list[dict], tokenizer=None) -> list[Document]:
+    """
+    Convert structured records into LangChain Document objects.
+
+    Preserve complete records that fit within the size budget.
+    Recursively split oversized records into overlapping chunks,
+    prepending contextual information where available.
+
+    Use a 480-token budget when a tokenizer is provided, otherwise
+    use an 1,800-character budget.
+
+    Args:
+        records (list[dict]): Structured records containing text and metadata.
+        tokenizer (PreTrainedTokenizerBase | None, optional): Hugging Face tokenizer used to measure chunk length in tokens.
+        If None, chunk length is measured in characters. Defaults to None.
+
+    Returns:
+        list[Document]: Retrieval-ready documents with record-level
+            metadata and unique chunk identifiers.
+    """
 
     chunks = []
     for row in records:
@@ -566,18 +755,23 @@ def make_chunks(records, tokenizer=None):
     require(len({c.metadata["chunk_id"] for c in chunks}) == len(chunks), "Duplicate chunks")
     return chunks
 
-
+#
 class LegalBertEmbeddings(Embeddings):
-    """Same checkpoint/mean-pooling geometry as the original app, now batched.
+    """
+    Generate dense vector embeddings using LegalBERT with batched inference
+    and attention-mask-aware mean pooling.
 
-    Attention-mask pooling excludes batch padding; special tokens are included,
-    as in the original single-input mean. No normalisation/distance change.
-    Both query and document encodings use this class. Oversized input fails
-    explicitly instead of silently dropping its ending.
+    Padding tokens are excluded from pooling, while special tokens are
+    included. Output vectors are not L2-normalised.
+
+    The same embedding procedure is used for documents and queries.
+    Inputs exceeding 512 tokens raise a ValueError to prevent silent
+    truncation.
+
+    Args:
+        Embeddings (LangChain class): Base Embeddings class.
     """
     def __init__(self, model_name=MODEL_NAME, batch_size=16, device=None):
-        import torch
-        from transformers import AutoModel, AutoTokenizer
         self.torch = torch
         self.batch_size = batch_size
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
@@ -585,7 +779,19 @@ class LegalBertEmbeddings(Embeddings):
         self.model = AutoModel.from_pretrained(model_name).to(self.device)
         self.model.eval()
 
-    def embed_documents(self, texts):
+    def embed_documents(self, texts: list[str]) -> list:
+        """
+        Embed documents.
+
+        Args:
+            texts (list[str]): Input texts.
+
+        Raises:
+            ValueError: Check maximum 512 token size.
+
+        Returns:
+            list: Embedding vectors.
+        """
         output = []
         for start in range(0, len(texts), self.batch_size):
             batch = texts[start:start + self.batch_size]
@@ -600,15 +806,45 @@ class LegalBertEmbeddings(Embeddings):
             output.extend(vectors.cpu().tolist())
         return output
 
-    def embed_query(self, text):
+    def embed_query(self, text: str) -> list:
+        """
+        Embed the query.
+
+        Args:
+            text (str): Input text.
+
+        Returns:
+            list: Vector embeddings.
+        """
         return self.embed_documents([text])[0]
 
+###########################################
+### ARTEFACT GENERATION AND PUBLICATION ###
+###########################################
 
-def write_json(path, data):
+def write_json(path: Path, data: Any):
+    """
+    Write JSON file.
+
+    Args:
+        path (Path): Destination JSON file path.
+        data (Any): JSON-serialisable Python object.
+    """
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def write_payload(directory, records, amounts, sections, pages, manifest):
+def write_payload(directory: Path, records: list[dict], amounts: dict[str, int], sections: list[dict], pages: list[str], manifest: dict[str, Any]):
+    """
+    Writes structured JSON artefacts only. FAISS, pickled chunks and the final publication manifest are written separately.
+
+    Args:
+        directory (Path): Directory to write outputs.
+        records (list[dict]): Records.
+        amounts (dict[str, int]): Amounts.
+        sections (list[dict]): Sections.
+        pages (list[str]): Pages.
+        manifest (dict[str, Any]): Manifest.
+    """
     write_json(directory / RECORDS_PATH.name, records)
     entries = [r for r in records if r["metadata"]["kind"] == "tariff_entry"]
     write_json(directory / TARIFF_PATH.name, dict(
@@ -622,12 +858,17 @@ def write_payload(directory, records, amounts, sections, pages, manifest):
     write_json(directory / PREPARATION_PATH.name, manifest)
 
 
-def publish(staging, destination):
-    """Publish a fully built generation; manifest is removed first/written last.
+def publish(staging: Path, destination: Path):
+    """
+    Publish a fully built generation; manifest is removed first/written last.
 
     Existing cached Streamlit sessions must be stopped before this operation.
     This prevents a new loader seeing a valid manifest during partial publication;
     it is not a multi-file transaction or a hot-reload protocol.
+
+    Args:
+        staging (Path): Staging directory.
+        destination (Path): Destination directory.
     """
     destination.mkdir(parents=True, exist_ok=True)
     (destination / MANIFEST_PATH.name).unlink(missing_ok=True)
@@ -665,7 +906,6 @@ def main():
         print(f"Validated {len(records)} records, 393 tariff entries, 35 levels and 60 multipliers.")
         print(f"Preview JSON: {preview}. Live JSON/indexes were not changed.")
         return
-    from langchain_community.vectorstores import FAISS
 
     embeddings = LegalBertEmbeddings(batch_size=args.batch_size, device=args.device)
     chunks = make_chunks(records, embeddings.tokenizer)

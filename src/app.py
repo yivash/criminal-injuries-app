@@ -1,6 +1,8 @@
 """Hybrid Criminal Injury Scheme assistant.
 
-NO embedding/index rebuild is needed. Uses existing artifacts produced by dataprep.py script.
+No embedding or FAISS index rebuild is required.
+The BM25 index is constructed from existing document chunks and cached by Streamlit. 
+Uses existing artifacts produced by dataprep.py script.
 Only load pickle artifacts produced by own trusted preparation run.
 
 Overview, exact levels and supported tariff comparisons make zero API calls.
@@ -20,12 +22,15 @@ import re
 import time
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import streamlit as st
 from langchain_community.retrievers import BM25Retriever
 from langchain_core.documents import Document
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
+
+from dataprep import digest
 
 ROOT = Path(__file__).resolve().parent.parent
 PDF_PATH = ROOT / "data" / "criminal-injuries-compensation-scheme-2012.pdf"
@@ -37,10 +42,6 @@ SECTIONS_PATH = ARTIFACT_DIR / "criminal_injuries_sections.json"
 MANIFEST_PATH = ARTIFACT_DIR / "criminal_injuries_manifest.json"
 DOCUMENT_ID = "criminal-injuries-compensation-scheme-2012-amended-2019"
 EXPECTED_SHA256 = "a3d57aa551a5d353a5f9c8242fa4bbb831c9eda6b93a4a4370f1457078127b35"
-
-
-def digest(value):
-    return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 REFUSAL = "I couldn't verify an answer from the available Scheme passages. Try specifying the injury, paragraph or procedure."
@@ -64,23 +65,59 @@ TEXT_FIXES = {"signifi cant": "significant", "me ntal": "mental", "uppe r": "upp
               "healedwounds": "healed wounds", "substantia l": "substantial"}
 
 
-def normalise(text):
+def normalise(text: str) -> str:
+    """
+    Apply normalisation inlcuding fixing common errors.
+
+    Args:
+        text (str): Input text.
+
+    Returns:
+        str: Output text.
+    """
     text = text.casefold().replace("’", "'")
     for before, after in TEXT_FIXES.items():
         text = text.replace(before, after)
     return text
 
 
-def tokenize(text):
+def tokenize(text: str) -> list:
+    """
+    Tokenize the text.
+
+    Args:
+        text (str): Input text.
+
+    Returns:
+        list: Tokenised text.
+    """
     words = re.findall(r"[a-z0-9]+", normalise(text))
     return [ALIASES.get(w, w) for w in words]
 
 
-def as_doc(row):
+def as_doc(row: dict) -> Document:
+    """
+    Transform record as Document.
+
+    Args:
+        row (dict): Input record.
+
+    Returns:
+        Document: Output document.
+    """
     return Document(page_content=row["text"], metadata=dict(row["metadata"]))
 
 
-def evidence_label(doc):
+def evidence_label(doc: Document) -> str:
+    """
+    Generate a human-readable source label from document metadata.
+
+    Args:
+        doc (Document): Document.
+
+    Returns:
+        str: Output text with retrieved evidence.
+    """
     m = doc.metadata
     page = f"PDF p. {m['pdf_page']}"
     if m.get("pdf_page_end", m["pdf_page"]) != m["pdf_page"]:
@@ -94,7 +131,20 @@ def evidence_label(doc):
     return f"{m.get('section_title', m.get('kind', 'Source'))}, {page}"
 
 
-def verify_artifacts(manifest, records, tariff, sections, chunks):
+def verify_artifacts(manifest: dict[str, Any], records: list[dict], tariff: dict, sections: list[dict], chunks: list[Document]) -> None:
+    """
+    Verify existinf artifacts.
+
+    Args:
+        manifest (dict[str, Any]): Manifest file.
+        records (list[dict]): Records.
+        tariff (dict): Tariffs.
+        sections (list[dict]): Sections.
+        chunks (list[Document]): Chunks.
+
+    Raises:
+        ValueError: Raises error with clear description on what failed.
+    """
     expected = {"document_id": DOCUMENT_ID, "source_sha256": EXPECTED_SHA256,
                 "pipeline_version": 1, "extraction_version": 2}
     if any(manifest.get(k) != v for k, v in expected.items()):
@@ -132,7 +182,16 @@ def verify_artifacts(manifest, records, tariff, sections, chunks):
             raise ValueError("Section text does not match source paragraphs.")
 
 
-def artifact_key():
+def artifact_key() -> tuple:
+    """
+    Checking all required paths parameters.
+
+    Raises:
+        ValueError: If any required artefact or source PDF is missing..
+
+    Returns:
+        tuple: Main parameters of the artifacts paths
+    """
     paths = [MANIFEST_PATH, RECORDS_PATH, TARIFF_PATH, SECTIONS_PATH, CHUNKS_PATH,
              PDF_PATH]
     try:
@@ -142,7 +201,19 @@ def artifact_key():
 
 
 @st.cache_resource(show_spinner=False)
-def load_engine(key):
+def load_engine(key: tuple) -> RetrievalEngine:
+    """
+    Load retrieval engine.
+
+    Args:
+        key (tuple): Artifacts paths with main params.
+
+    Raises:
+        ValueError: Error if artifact params are not correct.
+
+    Returns:
+        RetrievalEngine: Engine with needed objects (records, tariff, sections, chunks).
+    """
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
     if manifest.get("extraction_version") != 2 or manifest.get("source_sha256") != EXPECTED_SHA256:
         raise ValueError("Rebuild with the rewritten dataprep.py.")
@@ -160,6 +231,9 @@ def load_engine(key):
 
 
 class RetrievalEngine:
+    """
+    Retrieval Engine with custom methods based on likely queries.
+    """
     def __init__(self, records, tariff, sections, chunks):
         self.records = {r["metadata"]["record_id"]: as_doc(r) for r in records}
         self.rules = {r["metadata"]["paragraph"]: as_doc(r) for r in records if r["metadata"]["kind"] == "rule"}
@@ -204,10 +278,29 @@ class RetrievalEngine:
         answer += "\n\n".join("- " + text + " " + cite(*sources) for text, sources in bullets)
         return result(answer, docs, "cached_overview")
 
-    def linked_notes(self, docs):
+    def linked_notes(self, docs: list) -> list:
+        """
+        Added notes for the docs provided.
+
+        Args:
+            docs (list): Input documents.
+
+        Returns:
+            list: Notes from metadata file with "note_ids" key.
+        """
         return [self.notes[n] for n in dict.fromkeys(n for d in docs for n in d.metadata.get("note_ids", []))]
 
-    def retrieve(self, queries, procedure=False):
+    def retrieve(self, queries: list, procedure=False) -> tuple:
+        """
+        Retrieve docuemnts and diagnpstics for given queries.
+
+        Args:
+            queries (list): User queries.
+            procedure (bool, optional): Procedure flag. Defaults to False.
+
+        Returns:
+            tuple: Documents and dictionary with diagnostics.
+        """
         started = time.perf_counter()
         query = queries[-1]  # current question, with prior user context if needed
         direct = []
@@ -234,7 +327,19 @@ class RetrievalEngine:
                       "omitted_bundles": omitted,
                       "retrieval_seconds": round(time.perf_counter() - started, 3)}
 
-    def pack(self, candidates, procedure=False):
+    def pack(self, candidates: list, procedure=False) -> tuple:
+        """
+        Assemble evidence within the configured byte budget, expanding
+        parent records and linked notes where applicable.
+
+        Args:
+            candidates (list): Candidate blocks.
+            procedure (bool, optional): Procedure flag. Defaults to False.
+
+        Returns:
+            tuple: Selected documents and the number of evidence bundles
+                omitted due to the size budget.
+        """
         output, seen, covered, used, omitted = [], set(), set(), 0, 0
         for hit in candidates:
             rid = hit.metadata["record_id"]
@@ -260,8 +365,17 @@ class RetrievalEngine:
             covered.update(parent.metadata.get("child_record_ids", []))
         return output, omitted
 
-    def exact_answer(self, question):
-        """Only narrowly recognised, unambiguous computations bypass retrieval."""
+    def exact_answer(self, question: str) -> dict:
+        """
+        Only narrowly recognised, unambiguous computations bypass retrieval.
+
+        Args:
+            question (str): User question.
+
+        Returns:
+            dict | None: Direct answer, context and diagnostics, or None
+                if the question requires retrieval and generation.
+        """
         q = normalise(question).strip(" ?.!")
         if is_overview_request(q):
             return {"answer": self.overview["answer"], "context": self.overview["context"],
@@ -320,11 +434,31 @@ class RetrievalEngine:
                       compared_entries=len(entries), matching_entries=len(selected), calculation="min" if lowest else "max/top")
 
 
-def result(answer, context, route, **diagnostics):
+def result(answer: str, context: str, route: str, **diagnostics) -> dict:
+    """
+    Query result.
+
+    Args:
+        answer (str): Response.
+        context (str): Source documents supporting the answer.
+        route (str): Route.
+
+    Returns:
+        dict: Answer, context and diagnostics.
+    """
     return {"answer": answer, "context": context, "diagnostics": {"route": route, **diagnostics}}
 
 
-def is_overview_request(question):
+def is_overview_request(question: str) -> bool:
+    """
+    Boolean check whether questions can be considered as overview.
+
+    Args:
+        question (str): User query.
+
+    Returns:
+        bool: Direct regular expression check.
+    """
     q = normalise(question).strip(" ?.!")
     return bool(re.fullmatch(
         r"(?:please )?(?:summarise|summarize|summarise briefly|summarize briefly|"
@@ -334,8 +468,17 @@ def is_overview_request(question):
         or q in {"summary", "overview", "what is this document about", "what does this document cover"})
 
 
-def retrieval_queries(question, history):
-    """No LLM rewrite. Self-contained topic changes keep their own query."""
+def retrieval_queries(question: str, history: list) -> list:
+    """
+    No LLM rewrite. Self-contained topic changes keep their own query.
+
+    Args:
+        question (str): User query.
+        history (list): Chat history.
+
+    Returns:
+        list: Enhanced retrieval query.
+    """
     if not history or is_overview_request(question):
         return [question]
     q = normalise(question)
@@ -350,11 +493,21 @@ def retrieval_queries(question, history):
     return [question, previous[:2000] + "\nFollow-up: " + question]
 
 
-def validate_answer(answer, docs, levels):
-    """Format and numeric checks, NOT a semantic proof of every factual claim.
+def validate_answer(answer: str, docs: list, levels: list) -> tuple:
+    """
+    Format and numeric checks, NOT a semantic proof of every factual claim.
 
     Adjacent citations are checked jointly; two sources may support one claim.
     No silent retry/repair LLM call is made on failure.
+
+    Args:
+        answer (str): Generated answer.
+        docs (list): Retrieved evidence documents.
+        levels (dict): Mapping of tariff level codes to documents.
+
+    Returns:
+        tuple: Validated answer or refusal message, together with
+            the validation status.
     """
     if not isinstance(answer, str) or not answer.strip():
         return REFUSAL, "empty_response"
@@ -381,7 +534,17 @@ def validate_answer(answer, docs, levels):
 
 
 @st.cache_resource(show_spinner=False)
-def get_llm(model_name, api_key):
+def get_llm(model_name: str, api_key: str) -> ChatOpenAI:
+    """
+    Instantiate the OpenAI LLM.
+
+    Args:
+        model_name (str): Model name.
+        api_key (str): API key.
+
+    Returns:
+        ChatOpenAI: LLM model.
+    """
     return ChatOpenAI(model=model_name, api_key=api_key, max_retries=0, max_tokens=800, timeout=30)
 
 
@@ -402,7 +565,21 @@ knowledge, treat old assistant answers as evidence, or assert that these are tod
 """
 
 
-def answer_question(engine, question, history, llm=None):
+def answer_question(engine: RetrievalEngine, question: str, history: list, llm=None) -> dict:
+    """
+    Route questions to deterministic answer generation where supported,
+    otherwise retrieve relevant evidence and generate an LLM answer
+    subject to citation and numerical validation.
+
+    Args:
+        engine (RetrievalEngine): Retrieval Engine.
+        question (str): Use question.
+        history (list): History of the chat.
+        llm (ChatOpenAI, optional): OpenAI model. Defaults to None.
+
+    Returns:
+        dict: Answer, context and diagnostics.
+    """
     started = time.perf_counter()
     if len(question) > 4000:
         return result("Please shorten the question to 4,000 characters or fewer.", [], "input_limit")
@@ -432,7 +609,15 @@ def answer_question(engine, question, history, llm=None):
     return {"answer": answer, "context": docs, "diagnostics": diagnostics}
 
 
-def show_sources(message, key, debug):
+def show_sources(message: dict, key: int, debug: bool) -> None:
+    """
+    Show sources to the user.
+
+    Args:
+        message (dict): Message.
+        key (int): Key.
+        debug (bool): Debug mode.
+    """
     docs = message.get("sources", [])
     cited = sorted({int(n) for n in CITATION.findall(message["content"]) if 1 <= int(n) <= len(docs)})
     if cited:
